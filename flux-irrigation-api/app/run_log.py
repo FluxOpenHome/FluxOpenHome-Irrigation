@@ -1,0 +1,682 @@
+"""
+Flux Open Home - Run History Logger
+====================================
+Persistent JSONL-based run history with weather context.
+Captures zone on/off events from all sources:
+  - Manual starts/stops (API, dashboard)
+  - Timed shutoffs
+  - Weather pauses, system pauses, stop-all
+  - Schedule-triggered runs (detected by background state watcher)
+
+Each entry includes weather conditions at the time of the event.
+"""
+
+import json
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+RUN_LOG_FILE = "/data/run_history.jsonl"
+
+_ZONE_NUM_RE = re.compile(r'zone[_]?(\d+)', re.IGNORECASE)
+
+
+def _extract_zone_number(entity_id: str) -> int:
+    """Extract numeric zone number from entity_id (e.g. 'switch.xxx_zone_3' → 3)."""
+    m = _ZONE_NUM_RE.search(entity_id)
+    return int(m.group(1)) if m else 0
+
+# Cache of last-known zone states for the background watcher
+_zone_states: dict[str, str] = {}
+# Cache of zone start times for duration calculation
+_zone_start_times: dict[str, str] = {}
+
+
+def log_zone_event(
+    entity_id: str,
+    state: str,
+    source: str = "api",
+    zone_name: str = "",
+    duration_seconds: Optional[float] = None,
+):
+    """Log a zone on/off event with current weather context.
+
+    Args:
+        entity_id: The HA entity_id (e.g. switch.zone_1)
+        state: "on" or "off"
+        source: Where this event originated (api, dashboard, timed_shutoff,
+                weather_pause, system_pause, stop_all, schedule, unknown)
+        zone_name: Human-readable zone name
+        duration_seconds: For "off" events, how long the zone ran
+    """
+    now = datetime.now(timezone.utc)
+    entry = {
+        "timestamp": now.isoformat(),
+        "entity_id": entity_id,
+        "zone_name": zone_name,
+        "state": state,
+        "source": source,
+        "duration_seconds": duration_seconds,
+    }
+
+    # Capture weather context at this moment
+    try:
+        from routes.weather import _get_current_weather_snapshot
+        wx = _get_current_weather_snapshot()
+        if wx and wx.get("condition"):
+            entry["weather"] = {
+                "condition": wx.get("condition", ""),
+                "temperature": wx.get("temperature"),
+                "humidity": wx.get("humidity"),
+                "wind_speed": wx.get("wind_speed"),
+                "watering_multiplier": wx.get("watering_multiplier", 1.0),
+                "active_adjustments": [
+                    a.get("rule", "") for a in wx.get("active_adjustments", [])
+                ],
+            }
+    except Exception:
+        pass
+
+    # Capture moisture context at this moment
+    try:
+        from routes.moisture import (
+            _load_data as _load_moisture_data,
+            calculate_zone_moisture_multiplier,
+            get_cached_sensor_states,
+        )
+        moisture_data = _load_moisture_data()
+        if moisture_data.get("enabled") and moisture_data.get("probes") and entity_id != "system":
+            # Check if this zone has any mapped probes (sync-safe check)
+            has_probes = any(
+                entity_id in probe.get("zone_mappings", [])
+                for probe in moisture_data.get("probes", {}).values()
+            )
+            if has_probes:
+                entry["moisture"] = {
+                    "enabled": True,
+                    "has_probes": True,
+                    "last_evaluation": moisture_data.get("last_evaluation"),
+                    "duration_adjustment_active": moisture_data.get("duration_adjustment_active", False),
+                }
+                # Compute moisture multiplier live from cached sensor data
+                # (adjusted_durations may be empty/stale — this is always fresh)
+                sensor_states = get_cached_sensor_states(moisture_data.get("probes", {}))
+                zone_result = calculate_zone_moisture_multiplier(
+                    entity_id, moisture_data, sensor_states,
+                )
+                moisture_mult = zone_result.get("multiplier")
+                if moisture_mult is not None:
+                    entry["moisture"]["moisture_multiplier"] = round(moisture_mult, 3)
+                    entry["moisture"]["profile"] = zone_result.get("profile", "")
+                    entry["moisture"]["reason"] = zone_result.get("reason", "")
+                    entry["moisture"]["skip"] = zone_result.get("skip", False)
+                    # Capture sensor readings (T/M/B) from probe details
+                    for detail in zone_result.get("probe_details", []):
+                        readings = detail.get("depth_readings", {})
+                        if readings:
+                            sr = {}
+                            if "shallow" in readings:
+                                sr["T"] = round(readings["shallow"].get("value", 0), 1)
+                            if "mid" in readings:
+                                sr["M"] = round(readings["mid"].get("value", 0), 1)
+                            if "deep" in readings:
+                                sr["B"] = round(readings["deep"].get("value", 0), 1)
+                            if sr:
+                                entry["moisture"]["sensor_readings"] = sr
+                            break  # Use first probe's readings
+                # Also include adjusted duration info if available
+                adjusted = moisture_data.get("adjusted_durations", {})
+                for dur_eid, adj in adjusted.items():
+                    zone_suffix = entity_id.split(".", 1)[1] if "." in entity_id else entity_id
+                    if zone_suffix in dur_eid:
+                        entry["moisture"]["combined_multiplier"] = adj.get("combined_multiplier")
+                        entry["moisture"]["original_duration"] = adj.get("original")
+                        entry["moisture"]["adjusted_duration"] = adj.get("adjusted")
+                        break
+    except Exception as e:
+        print(f"[RUN_LOG] Moisture context capture error: {e}")
+        import traceback
+        traceback.print_exc()
+
+    # Track start times for duration calculation
+    if state in ("on", "open"):
+        _zone_start_times[entity_id] = now.isoformat()
+    elif state in ("off", "closed") and duration_seconds is None:
+        # Calculate duration from tracked start time
+        start_ts = _zone_start_times.pop(entity_id, None)
+        if start_ts:
+            try:
+                start_dt = datetime.fromisoformat(start_ts.replace("Z", "+00:00"))
+                entry["duration_seconds"] = round((now - start_dt).total_seconds(), 1)
+            except (ValueError, TypeError):
+                pass
+
+    try:
+        os.makedirs(os.path.dirname(RUN_LOG_FILE), exist_ok=True)
+        with open(RUN_LOG_FILE, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+    except Exception as e:
+        print(f"[RUN_LOG] Failed to write: {e}")
+
+
+def log_probe_event(
+    probe_id: str,
+    event_type: str,
+    display_name: str = "",
+    zone_entity_id: str = "",
+    zone_name: str = "",
+    details: Optional[dict] = None,
+):
+    """Log a moisture probe event (wake, moisture_skip, etc.).
+
+    Args:
+        probe_id: The probe identifier (e.g. "gophr_1")
+        event_type: "probe_wake", "moisture_skip", etc.
+        display_name: Human-readable probe name/alias
+        zone_entity_id: The zone entity this event relates to (if any)
+        zone_name: Human-readable zone name
+        details: Extra context (sensor readings, multiplier, etc.)
+    """
+    now = datetime.now(timezone.utc)
+    entry = {
+        "timestamp": now.isoformat(),
+        "entity_id": zone_entity_id or f"probe.{probe_id}",
+        "zone_name": zone_name,
+        "state": event_type,
+        "source": "moisture_probe",
+        "probe_id": probe_id,
+        "probe_name": display_name or probe_id,
+    }
+    if details:
+        entry.update(details)
+
+    try:
+        os.makedirs(os.path.dirname(RUN_LOG_FILE), exist_ok=True)
+        with open(RUN_LOG_FILE, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+    except Exception as e:
+        print(f"[RUN_LOG] Failed to write probe event: {e}")
+
+
+def get_run_history(hours: int = 24, zone_id: Optional[str] = None, limit: int = 5000) -> list[dict]:
+    """Read run history entries from the JSONL log.
+
+    Args:
+        hours: Only return events from the last N hours
+        zone_id: Filter to a specific entity_id
+        limit: Max entries to return
+    """
+    if not os.path.exists(RUN_LOG_FILE):
+        return []
+
+    cutoff = None
+    if hours > 0:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+
+    # Filter out hidden zones beyond detected_zone_count
+    max_zones = 0
+    try:
+        from config import get_config
+        cfg = get_config()
+        max_zones = cfg.detected_zone_count if hasattr(cfg, "detected_zone_count") else 0
+    except Exception:
+        pass
+
+    entries = []
+    try:
+        with open(RUN_LOG_FILE, "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    if cutoff and entry.get("timestamp", "") < cutoff:
+                        continue
+                    is_probe_event = entry.get("source") == "moisture_probe"
+                    if zone_id and entry.get("entity_id") != zone_id:
+                        # Allow probe events through if they relate to the filtered zone
+                        if not is_probe_event:
+                            continue
+                    # Skip hidden zones beyond detected expansion board count
+                    # (but never filter out probe events)
+                    if max_zones > 0 and not is_probe_event:
+                        zn = _extract_zone_number(entry.get("entity_id", ""))
+                        if zn > max_zones:
+                            continue
+                    entries.append(entry)
+                except json.JSONDecodeError:
+                    continue
+    except Exception:
+        return []
+
+    # Return most recent entries, sorted newest first
+    entries.sort(key=lambda e: e.get("timestamp", ""), reverse=True)
+    return entries[:limit]
+
+
+def clear_run_history():
+    """Delete the run history log file."""
+    try:
+        if os.path.exists(RUN_LOG_FILE):
+            os.remove(RUN_LOG_FILE)
+        return True
+    except Exception as e:
+        print(f"[RUN_LOG] Failed to clear: {e}")
+        return False
+
+
+def cleanup_run_history(retention_days: int = 365):
+    """Remove run history entries older than retention period."""
+    if not os.path.exists(RUN_LOG_FILE):
+        return
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+    kept = []
+    try:
+        with open(RUN_LOG_FILE, "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    if entry.get("timestamp", "") >= cutoff:
+                        kept.append(line)
+                except json.JSONDecodeError:
+                    continue
+        with open(RUN_LOG_FILE, "w") as f:
+            for line in kept:
+                f.write(line + "\n")
+    except Exception as e:
+        print(f"[RUN_LOG] Failed to cleanup: {e}")
+
+
+async def _handle_state_change(entity_id: str, new_state: str, old_state: str,
+                               zone_name: str, source: str = "schedule"):
+    """Process a zone state change: log the event and enforce pause if needed."""
+    import ha_client
+
+    global _zone_states
+
+    # Check if system is currently paused
+    system_paused = False
+    try:
+        from routes.schedule import _load_schedules
+        schedule_data = _load_schedules()
+        system_paused = schedule_data.get("system_paused", False)
+    except Exception:
+        pass
+
+    # Enforce pause: if system is paused and a zone just turned on,
+    # immediately turn it off (safety net for ESPHome schedule bypass)
+    if system_paused and new_state in ("on", "open"):
+        if old_state not in ("on", "open"):
+            domain = entity_id.split(".")[0] if "." in entity_id else "switch"
+            if domain == "valve":
+                await ha_client.call_service("valve", "close", {"entity_id": entity_id})
+            else:
+                await ha_client.call_service("switch", "turn_off", {"entity_id": entity_id})
+            log_zone_event(
+                entity_id=entity_id,
+                state="off",
+                source="pause_enforced",
+                zone_name=zone_name,
+            )
+            print(f"[RUN_LOG] Pause enforced: turned off {entity_id} "
+                  f"(zone started while system paused)")
+            _zone_states[entity_id] = "off"
+            return
+
+    is_on = new_state in ("on", "open")
+    is_off = new_state in ("off", "closed")
+
+    if is_on or is_off:
+        # Skip OFF events where we never saw the ON — these are state snapshots
+        # from add-on restarts or initial WebSocket subscription, not real runs.
+        # Exception: if there's a recent unmatched ON event in the log (zone was
+        # running when the add-on restarted), still log the OFF to close the cycle.
+        if is_off and entity_id not in _zone_start_times:
+            recent = get_run_history(hours=24, zone_id=entity_id, limit=1)
+            if recent and recent[0].get("state") in ("on", "open"):
+                # There's an unmatched ON — this OFF closes the cycle, let it through
+                pass
+            else:
+                _zone_states[entity_id] = new_state
+                return
+
+        # Only log as "schedule" source if we don't already have
+        # a recent entry (to avoid duplicating API-triggered events)
+        recent = get_run_history(hours=1, zone_id=entity_id, limit=1)
+        already_logged = False
+        if recent:
+            last_ts = recent[0].get("timestamp", "")
+            last_state = recent[0].get("state", "")
+            try:
+                last_dt = datetime.fromisoformat(last_ts.replace("Z", "+00:00"))
+                age = (datetime.now(timezone.utc) - last_dt).total_seconds()
+                if age < 5 and last_state == new_state:
+                    already_logged = True
+            except (ValueError, TypeError):
+                pass
+
+        if not already_logged:
+            log_zone_event(
+                entity_id=entity_id,
+                state=new_state,
+                source=source,
+                zone_name=zone_name,
+            )
+
+    _zone_states[entity_id] = new_state
+
+    # Notify moisture probe module for Gophr sleep/wake control
+    if is_on or is_off:
+        try:
+            from routes.moisture import on_zone_state_change
+            await on_zone_state_change(entity_id, new_state)
+        except Exception as e:
+            print(f"[RUN_LOG] Moisture zone state hook error: {e}")
+
+
+def _get_probe_sensor_entities() -> set:
+    """Get the set of moisture probe sensor entity IDs to watch.
+
+    Watches moisture sensors for skip↔factor transitions (only if apply_factors is on),
+    AND sleep_duration sensors for wake detection (always, if probes are enabled).
+    """
+    try:
+        from routes.moisture import _load_data as _load_moisture_data
+        data = _load_moisture_data()
+        if not data.get("enabled"):
+            return set()
+        entities = set()
+        apply_factors = data.get("apply_factors_to_schedule", False)
+        for probe_id, probe in data.get("probes", {}).items():
+            # Moisture sensors — only if apply_factors is enabled
+            if apply_factors:
+                for depth in ("shallow", "mid", "deep"):
+                    sensor_eid = probe.get("sensors", {}).get(depth)
+                    if sensor_eid:
+                        entities.add(sensor_eid)
+            # Sleep duration sensor — always watched for wake detection
+            sleep_eid = probe.get("extra_sensors", {}).get("sleep_duration")
+            if sleep_eid:
+                entities.add(sleep_eid)
+        return entities
+    except Exception:
+        return set()
+
+
+def _get_schedule_entities() -> set:
+    """Get schedule-related entity IDs that trigger timeline recalculation.
+
+    Watches start times, run durations, zone enables, and schedule enable.
+    Changes to any of these require recalculating the irrigation schedule
+    timeline so probe wake times are updated.
+    """
+    try:
+        from routes.moisture import _get_schedule_entity_ids
+        return _get_schedule_entity_ids()
+    except Exception:
+        return set()
+
+
+async def _handle_probe_sensor_change(entity_id: str, new_state: str, old_state: str):
+    """Handle a moisture probe sensor state change.
+
+    Checks if the reading change would cause a skip↔factor transition for
+    any mapped zone. If so, triggers an immediate factor re-evaluation.
+    Also handles probe wake detection for pending sleep duration writes.
+    """
+    import asyncio
+
+    # Wake detection: unavailable → real value means probe woke up
+    # Run as background task so it doesn't block transition detection
+    if old_state in ("unavailable", "unknown") and new_state not in ("unavailable", "unknown"):
+        try:
+            from routes.moisture import on_probe_wake
+            asyncio.create_task(on_probe_wake(entity_id))
+        except Exception as e:
+            print(f"[RUN_LOG] Probe wake hook error: {e}")
+
+    # Skip↔factor transition detection — runs immediately, not blocked by wake handler
+    try:
+        from routes.moisture import check_skip_factor_transition
+        needs_reeval = await check_skip_factor_transition(entity_id, new_state, old_state)
+        if needs_reeval:
+            print(f"[RUN_LOG] Probe sensor {entity_id} triggered skip↔factor transition — "
+                  f"re-evaluating factors")
+            from routes.moisture import apply_adjusted_durations
+            result = await apply_adjusted_durations()
+            applied = result.get("applied", 0)
+            print(f"[RUN_LOG] Auto factor re-evaluation complete: {applied} zone(s) updated")
+    except Exception as e:
+        print(f"[RUN_LOG] Probe sensor transition check error: {e}")
+
+
+_schedule_recalc_task: "asyncio.Task | None" = None
+_schedule_recalc_pending = False
+
+
+async def _debounced_timeline_recalc():
+    """Wait 3 seconds then recalculate the timeline. Debounces rapid changes."""
+    import asyncio
+    global _schedule_recalc_pending
+    await asyncio.sleep(3)
+    _schedule_recalc_pending = False
+    try:
+        from routes.moisture import calculate_irrigation_timeline
+        await calculate_irrigation_timeline()
+    except Exception as e:
+        print(f"[RUN_LOG] Schedule timeline recalculation error: {e}")
+
+
+async def _handle_schedule_entity_change(entity_id: str, new_state: str, old_state: str):
+    """Handle a schedule-related entity state change.
+
+    Triggers recalculation of the irrigation schedule timeline so probe
+    wake times are updated when start times, durations, or zone enables change.
+    Debounced to 3 seconds to prevent rapid-fire recalculations when many
+    entities change at once (e.g., after a restart or bulk update).
+    """
+    import asyncio
+    global _schedule_recalc_task, _schedule_recalc_pending
+    print(f"[RUN_LOG] Schedule entity changed: {entity_id} ({old_state} → {new_state})")
+    if not _schedule_recalc_pending:
+        _schedule_recalc_pending = True
+        print(f"[RUN_LOG] Timeline recalculation scheduled (3s debounce)")
+    if _schedule_recalc_task and not _schedule_recalc_task.done():
+        _schedule_recalc_task.cancel()
+    _schedule_recalc_task = asyncio.create_task(_debounced_timeline_recalc())
+
+
+async def _watch_via_websocket(allowed_entities: set):
+    """Subscribe to HA state_changed events via WebSocket for real-time logging.
+
+    This gives sub-second event delivery — HA pushes state changes the instant
+    they happen, so pump relay on/off timing is captured accurately relative
+    to zone valve changes.
+
+    Also monitors moisture probe sensors for skip↔factor transitions to
+    automatically re-apply schedule adjustments.
+    """
+    import websockets
+    from config import get_config
+
+    config = get_config()
+    token = config.supervisor_token
+    ws_url = "ws://supervisor/core/websocket"
+
+    # Build combined watch set: zone entities + probe sensor entities + schedule entities
+    probe_entities = _get_probe_sensor_entities()
+    schedule_entities = _get_schedule_entities()
+    all_watched = allowed_entities | probe_entities | schedule_entities
+    if probe_entities:
+        print(f"[RUN_LOG] Also watching {len(probe_entities)} probe sensor entities "
+              f"for skip↔factor transitions")
+    if schedule_entities:
+        print(f"[RUN_LOG] Also watching {len(schedule_entities)} schedule entities "
+              f"for timeline recalculation")
+
+    extra_headers = {"Authorization": f"Bearer {token}"}
+
+    async with websockets.connect(ws_url, additional_headers=extra_headers) as ws:
+        # Step 1: auth_required
+        msg = json.loads(await ws.recv())
+        if msg.get("type") != "auth_required":
+            raise ConnectionError(f"Unexpected WS message: {msg}")
+
+        # Step 2: Authenticate
+        await ws.send(json.dumps({"type": "auth", "access_token": token}))
+        msg = json.loads(await ws.recv())
+        if msg.get("type") != "auth_ok":
+            raise PermissionError(f"WS auth failed: {msg}")
+
+        # Step 3: Subscribe to state_changed events
+        await ws.send(json.dumps({
+            "id": 1,
+            "type": "subscribe_events",
+            "event_type": "state_changed",
+        }))
+        msg = json.loads(await ws.recv())
+        if not msg.get("success"):
+            raise RuntimeError(f"WS subscribe failed: {msg}")
+
+        print(f"[RUN_LOG] WebSocket connected — real-time monitoring active "
+              f"({len(allowed_entities)} zone + {len(probe_entities)} probe + "
+              f"{len(schedule_entities)} schedule entities)")
+
+        # Step 4: Listen for events
+        async for raw_msg in ws:
+            try:
+                msg = json.loads(raw_msg)
+                if msg.get("type") != "event":
+                    continue
+                event_data = msg.get("event", {}).get("data", {})
+                entity_id = event_data.get("entity_id", "")
+
+                if entity_id not in all_watched:
+                    continue
+
+                new_state_obj = event_data.get("new_state", {})
+                old_state_obj = event_data.get("old_state", {})
+                new_state = new_state_obj.get("state", "unknown") if new_state_obj else "unknown"
+                old_state = old_state_obj.get("state", "unknown") if old_state_obj else "unknown"
+
+                if new_state == old_state:
+                    continue
+
+                # Route to appropriate handler
+                if entity_id in allowed_entities:
+                    attrs = new_state_obj.get("attributes", {}) if new_state_obj else {}
+                    zone_name = attrs.get("friendly_name", entity_id)
+                    await _handle_state_change(entity_id, new_state, old_state, zone_name)
+                elif entity_id in probe_entities:
+                    await _handle_probe_sensor_change(entity_id, new_state, old_state)
+                elif entity_id in schedule_entities:
+                    await _handle_schedule_entity_change(entity_id, new_state, old_state)
+
+            except json.JSONDecodeError:
+                continue
+            except Exception as e:
+                print(f"[RUN_LOG] WebSocket event processing error: {e}")
+
+
+async def _watch_via_polling(allowed_entities: set):
+    """Fallback: poll zone states every 5 seconds if WebSocket is unavailable."""
+    import asyncio
+    import ha_client
+    from config import get_config
+
+    global _zone_states
+
+    print("[RUN_LOG] Polling fallback active (5-second interval)")
+
+    while True:
+        try:
+            config = get_config()
+            if not config.allowed_zone_entities:
+                await asyncio.sleep(30)
+                continue
+
+            entities = await ha_client.get_entities_by_ids(config.allowed_zone_entities)
+
+            for entity in entities:
+                entity_id = entity["entity_id"]
+                current_state = entity.get("state", "unknown")
+                prev_state = _zone_states.get(entity_id)
+
+                if current_state != prev_state:
+                    attrs = entity.get("attributes", {})
+                    zone_name = attrs.get("friendly_name", entity_id)
+
+                    if prev_state is None and current_state in ("on", "open"):
+                        # First poll and zone is already on
+                        log_zone_event(
+                            entity_id=entity_id,
+                            state=current_state,
+                            source="schedule",
+                            zone_name=zone_name,
+                        )
+                        print(f"[RUN_LOG] Initial on state detected: {entity_id} ({zone_name})")
+                    elif prev_state is not None:
+                        await _handle_state_change(entity_id, current_state,
+                                                   prev_state, zone_name)
+
+                    _zone_states[entity_id] = current_state
+
+        except Exception as e:
+            print(f"[RUN_LOG] Polling error: {e}")
+
+        await asyncio.sleep(5)
+
+
+async def watch_zone_states():
+    """Background task: monitor zone state changes in real time.
+
+    Uses HA WebSocket subscription for instant event delivery (sub-second).
+    Falls back to 5-second polling if the WebSocket connection fails.
+
+    This catches ALL zone state changes regardless of source:
+      - API/dashboard starts and stops
+      - ESPHome schedule-triggered runs
+      - Firmware-controlled entities (pump relay, master valve)
+      - HA automations
+      - Manual toggles
+
+    Also enforces system pause: if the system is paused and a zone turns on,
+    it is immediately turned off.
+    """
+    import asyncio
+    from config import get_config
+
+    while True:
+        try:
+            config = get_config()
+            if not config.allowed_zone_entities:
+                await asyncio.sleep(30)
+                continue
+
+            allowed = set(config.allowed_zone_entities)
+
+            # Filter out hidden zones beyond detected_zone_count
+            max_zones = config.detected_zone_count if hasattr(config, "detected_zone_count") else 0
+            if max_zones > 0:
+                allowed = {
+                    eid for eid in allowed
+                    if _extract_zone_number(eid) <= max_zones
+                }
+
+            # Try WebSocket first (real-time, sub-second)
+            try:
+                await _watch_via_websocket(allowed)
+            except Exception as ws_err:
+                print(f"[RUN_LOG] WebSocket failed ({ws_err}), falling back to polling")
+                await _watch_via_polling(allowed)
+
+        except Exception as e:
+            print(f"[RUN_LOG] Zone watcher error: {e}")
+
+        # If we get here, the connection dropped — reconnect after a brief delay
+        await asyncio.sleep(5)
